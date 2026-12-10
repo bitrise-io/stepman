@@ -4,25 +4,18 @@
 // binary downloads.
 //
 // Every operation is bounded, so a stalled server fails the step instead of
-// hanging the build. The bounds, from the inside out:
+// hanging the build:
 //
-//   - Per attempt, the transport waits at most DefaultResponseHeaderTimeout
-//     for the response headers once the request is written, on top of
-//     cleanhttp's dial and TLS handshake limits. This is what detects a server that
-//     accepted the connection and went silent, however large the body would
-//     have been. Such an attempt is retried like any other network error.
-//   - Transient failures (network errors, 5xx, 429) are retried up to retryMax
-//     times with exponential backoff: 1s, 2s, 4s, 8s, 15s in total. A
-//     Retry-After from the server is honoured up to retryWaitMax.
-//   - Per operation, each client caps the whole thing, retries, backoff and
-//     reading the body included: DefaultInventoryTimeout for inventory reads,
-//     DefaultDownloadTimeout for archive and executable downloads. This is the
-//     only bound on a body that stalls after the headers arrived.
+//   - Each attempt waits at most DefaultResponseHeaderTimeout for the response
+//     headers. This catches a server that accepted the connection and went
+//     silent; the attempt is then retried like any other network error.
+//   - Transient failures (network errors, 5xx, 429) are retried with backoff.
+//   - Each client caps a whole Get or Download, retries and body included:
+//     DefaultInventoryTimeout for inventory reads, DefaultDownloadTimeout for
+//     downloads. This is the only bound on a body that stalls mid-stream.
 //
-// Worst cases: an inventory read fails within 60s. A download fails within
-// 5min; a mirror that never answers is given up on after about 2m45s
-// (5 attempts × 30s + 15s backoff), one that stalls mid-body after the full
-// 5min.
+// Against a server that never answers, an inventory read fits only two
+// attempts into its deadline; every retry runs only when attempts fail fast.
 package httpfetch
 
 import (
@@ -39,7 +32,6 @@ import (
 	"time"
 
 	_ "github.com/bartventer/httpcache/store/memcache"
-	"github.com/hashicorp/go-cleanhttp"
 	"github.com/hashicorp/go-retryablehttp"
 )
 
@@ -53,17 +45,14 @@ const (
 	// and writing the body to disk included.
 	DefaultDownloadTimeout = 5 * time.Minute
 
-	// Retry policy for transient failures. Pinned here rather than taken from
-	// retryablehttp's defaults so the worst cases documented above stay true
-	// across upgrades.
+	// Retry policy, pinned so a retryablehttp upgrade cannot change the bounds.
 	retryMax     = 4
 	retryWaitMin = 1 * time.Second
 	retryWaitMax = 30 * time.Second
 )
 
 // Client streams or atomically downloads HTTP resources. Implementations in
-// this package retry transient failures and bound every Get and Download, as
-// described in the package documentation.
+// this package retry transient failures and bound every operation.
 type Client interface {
 	// Get streams the body of url. The caller closes the returned reader.
 	// Non-2xx responses are returned as an error.
@@ -83,11 +72,9 @@ type Client interface {
 // Clients are a pair of caching and passthrough clients.
 // They share one connection pool, for performance.
 type Clients struct {
-	// Caching reads through a HTTP cache that honours Cache-Control and revalidates with ETags.
-	// It serves the inventory, bounded by DefaultInventoryTimeout per read.
+	// Caching reads the inventory through a HTTP cache that honours Cache-Control and revalidates with ETags.
 	Caching Client
-	// Passthrough fetches step archives and precompiled executables, uncached,
-	// bounded by DefaultDownloadTimeout per download.
+	// Passthrough fetches step archives and precompiled executables, uncached.
 	Passthrough Client
 }
 
@@ -112,19 +99,11 @@ func newClient(httpClient *http.Client, timeout time.Duration) *client {
 	return &client{httpClient: httpClient, timeout: timeout}
 }
 
-// newTransport returns the pooled transport the clients share, with the
-// per-attempt response header bound on top of cleanhttp's dial and TLS limits.
-func newTransport(responseHeaderTimeout time.Duration) *http.Transport {
-	t := cleanhttp.DefaultPooledTransport()
-	t.ResponseHeaderTimeout = responseHeaderTimeout
-	return t
-}
-
-// newRetryingClient returns an *http.Client that retries transient failures
-// over transport.
-func newRetryingClient(logger Logger, transport http.RoundTripper) *http.Client {
+// newRetryingClient returns an *http.Client that retries transient failures,
+// each attempt waiting at most responseHeaderTimeout for the response headers.
+func newRetryingClient(logger Logger, responseHeaderTimeout time.Duration) *http.Client {
 	rc := retryablehttp.NewClient()
-	rc.HTTPClient.Transport = transport
+	rc.HTTPClient.Transport.(*http.Transport).ResponseHeaderTimeout = responseHeaderTimeout
 	rc.RetryMax = retryMax
 	rc.RetryWaitMin = retryWaitMin
 	rc.RetryWaitMax = retryWaitMax
@@ -140,18 +119,17 @@ func cappedBackoff(waitMin, waitMax time.Duration, attemptNum int, resp *http.Re
 	return min(retryablehttp.DefaultBackoff(waitMin, waitMax, attemptNum, resp), waitMax)
 }
 
-// NewClient returns an uncached Client for step archives and precompiled
-// executables, bounded by DefaultDownloadTimeout per operation. Inventory
-// reads belong on the caching client from NewCachingClient.
+// NewClient returns an uncached Client bounded by DefaultDownloadTimeout.
+// Inventory reads belong on the caching client from NewCachingClient.
 func NewClient(logger Logger) Client {
-	return newClient(newRetryingClient(logger, newTransport(DefaultResponseHeaderTimeout)), DefaultDownloadTimeout)
+	return newClient(newRetryingClient(logger, DefaultResponseHeaderTimeout), DefaultDownloadTimeout)
 }
 
 // NewCachingClient returns a caching and a passthrough Client. Both run over the
 // same retrying transport, so they share one connection pool.
 func NewCachingClient(logger Logger) (Clients, error) {
 	// The cache is layered above the retries, so a 500 is retried before it is stored.
-	passthrough := newRetryingClient(logger, newTransport(DefaultResponseHeaderTimeout))
+	passthrough := newRetryingClient(logger, DefaultResponseHeaderTimeout)
 	caching, err := NewCachingWithClient(logger, passthrough)
 	if err != nil {
 		return Clients{}, err
@@ -164,17 +142,16 @@ func NewCachingClient(logger Logger) (Clients, error) {
 }
 
 // NewUncachedClients returns the pair NewCachingClient would, without the
-// inventory cache, for when that cache cannot be opened. Each keeps its bound.
+// inventory cache, for when that cache cannot be opened.
 func NewUncachedClients(logger Logger) Clients {
-	hc := newRetryingClient(logger, newTransport(DefaultResponseHeaderTimeout))
+	hc := newRetryingClient(logger, DefaultResponseHeaderTimeout)
 	return Clients{
 		Caching:     newClient(hc, DefaultInventoryTimeout),
 		Passthrough: newClient(hc, DefaultDownloadTimeout),
 	}
 }
 
-// NewCachingWithClient returns a caching Client bounded by
-// DefaultInventoryTimeout per read.
+// NewCachingWithClient returns a caching Client bounded by DefaultInventoryTimeout.
 // Prefer NewCachingClient unless you need a specific transport.
 func NewCachingWithClient(logger Logger, httpClient *http.Client) (Client, error) {
 	upstream := httpClient.Transport
@@ -193,15 +170,14 @@ func NewCachingWithClient(logger Logger, httpClient *http.Client) (Client, error
 }
 
 // NewWithClient returns an uncached Client backed by the given httpClient,
-// bounded by DefaultDownloadTimeout per operation.
+// bounded by DefaultDownloadTimeout.
 // Prefer NewClient unless you need a specific transport.
 func NewWithClient(httpClient *http.Client) Client {
 	return newClient(httpClient, DefaultDownloadTimeout)
 }
 
 func (c *client) Get(parent context.Context, url string) (io.ReadCloser, error) {
-	// One deadline for the whole operation: the retries and backoff inside Do,
-	// then the body stream, released when the caller closes it.
+	// One deadline covers the retries inside Do and reading the body; Close releases it.
 	ctx, cancel := context.WithTimeout(parent, c.timeout)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
@@ -211,13 +187,10 @@ func (c *client) Get(parent context.Context, url string) (io.ReadCloser, error) 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
 		cancel()
-		return nil, fmt.Errorf("GET %s: %w", url, c.explainTimeout(ctx, parent, err))
+		return nil, fmt.Errorf("GET %s: %w", url, err)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		snippet, readErr := io.ReadAll(io.LimitReader(resp.Body, 1024))
-		if readErr != nil {
-			readErr = c.explainTimeout(ctx, parent, readErr)
-		}
 		closeErr := resp.Body.Close()
 		cancel()
 		return nil, errors.Join(
@@ -226,37 +199,13 @@ func (c *client) Get(parent context.Context, url string) (io.ReadCloser, error) 
 			closeErr,
 		)
 	}
-	return &boundedBody{
-		ReadCloser: resp.Body,
-		cancel:     cancel,
-		explain:    func(err error) error { return c.explainTimeout(ctx, parent, err) },
-	}, nil
+	return &boundedBody{ReadCloser: resp.Body, cancel: cancel}, nil
 }
 
-// explainTimeout names the operation timeout in err when that deadline, not the
-// caller's context, ended the request. It decides on the contexts rather than on
-// err, because the transport's header timeout also matches context.DeadlineExceeded.
-func (c *client) explainTimeout(ctx, parent context.Context, err error) error {
-	if errors.Is(ctx.Err(), context.DeadlineExceeded) && parent.Err() == nil {
-		return fmt.Errorf("gave up after %s, the limit for the whole operation including retries: %w", c.timeout, err)
-	}
-	return err
-}
-
-// boundedBody is a response body that releases the operation deadline on Close
-// and explains a timeout that cuts the stream short.
+// boundedBody is a response body that releases the operation deadline on Close.
 type boundedBody struct {
 	io.ReadCloser
-	cancel  context.CancelFunc
-	explain func(error) error
-}
-
-func (b *boundedBody) Read(p []byte) (int, error) {
-	n, err := b.ReadCloser.Read(p)
-	if err != nil && !errors.Is(err, io.EOF) {
-		err = b.explain(err)
-	}
-	return n, err
+	cancel context.CancelFunc
 }
 
 func (b *boundedBody) Close() error {

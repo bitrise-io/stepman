@@ -17,9 +17,8 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// The deadlines in these tests are milliseconds so a stall is detected
-// quickly; the production values only change the arithmetic. The servers use
-// real sockets, which rules out testing/synctest.
+// The bounds in these tests are milliseconds so a stall is detected quickly.
+// The servers use real sockets, which rules out testing/synctest.
 
 // stallingServer runs prelude on every request, then never finishes the
 // response: the handler blocks until the client goes away or the test ends.
@@ -58,9 +57,8 @@ func flushPartialBody(t *testing.T, w http.ResponseWriter) {
 	}
 }
 
-// requireRequests waits for the server to have counted want requests. The
-// client can give up on a request before the server's handler has run, so the
-// count can lag behind the client returning.
+// requireRequests waits for the server to have counted want requests: the
+// client can give up before the server's handler has run.
 func requireRequests(t *testing.T, requests *atomic.Int32, want int32) {
 	t.Helper()
 	require.Eventually(t, func() bool { return requests.Load() == want }, 5*time.Second, 5*time.Millisecond,
@@ -70,7 +68,7 @@ func requireRequests(t *testing.T, requests *atomic.Int32, want int32) {
 // newTestClient is the production client stack with the given bounds.
 func newTestClient(t *testing.T, responseHeaderTimeout, operationTimeout time.Duration) *client {
 	t.Helper()
-	return newClient(newRetryingClient(testLogger{t}, newTransport(responseHeaderTimeout)), operationTimeout)
+	return newClient(newRetryingClient(testLogger{t}, responseHeaderTimeout), operationTimeout)
 }
 
 // withFastBackoff shrinks the retry backoff to a millisecond, so a test that
@@ -94,11 +92,7 @@ func TestResponseHeaderTimeoutFailsEachAttemptAgainstASilentServer(t *testing.T)
 	require.Error(t, err)
 	var netErr net.Error
 	require.True(t, errors.As(err, &netErr) && netErr.Timeout(), "expected a timeout error, got %v", err)
-	// The header timeout error also satisfies errors.Is(err, context.DeadlineExceeded),
-	// so tell the two bounds apart by their messages.
 	require.Contains(t, err.Error(), "timeout awaiting response headers")
-	require.NotContains(t, err.Error(), "gave up after", "the header timeout, not the operation deadline, should have fired")
-	// A header timeout is retried like any other network error.
 	requireRequests(t, &requests, 1+retryMax)
 }
 
@@ -112,7 +106,6 @@ func TestOperationTimeoutFailsASilentServerBeforeTheHeaderTimeout(t *testing.T) 
 	elapsed := time.Since(start)
 
 	require.ErrorIs(t, err, context.DeadlineExceeded)
-	require.Contains(t, err.Error(), "gave up after 200ms")
 	requireRequests(t, &requests, 1)
 	require.Less(t, elapsed, DefaultResponseHeaderTimeout/2, "the 30s header timeout should not have been waited out")
 }
@@ -145,7 +138,6 @@ func TestDownloadTimesOutOnABodyThatStallsAfterTheHeaders(t *testing.T) {
 	err := c.Download(t.Context(), destPath, srv.URL)
 
 	require.ErrorIs(t, err, context.DeadlineExceeded)
-	require.Contains(t, err.Error(), "gave up after 200ms")
 	_, statErr := os.Stat(destPath)
 	require.True(t, os.IsNotExist(statErr), "no partial file may appear at destPath")
 	entries, err := os.ReadDir(filepath.Dir(destPath))
@@ -153,7 +145,7 @@ func TestDownloadTimesOutOnABodyThatStallsAfterTheHeaders(t *testing.T) {
 	require.Empty(t, entries, "the temp file should have been cleaned up")
 }
 
-func TestGetBodyReadReportsTheOperationTimeout(t *testing.T) {
+func TestGetBodyReadTimesOutOnABodyThatStalls(t *testing.T) {
 	var requests atomic.Int32
 	srv := stallingServer(t, &requests, flushPartialBody)
 	c := newTestClient(t, DefaultResponseHeaderTimeout, 200*time.Millisecond)
@@ -164,21 +156,7 @@ func TestGetBodyReadReportsTheOperationTimeout(t *testing.T) {
 
 	got, err := io.ReadAll(body)
 	require.ErrorIs(t, err, context.DeadlineExceeded)
-	require.Contains(t, err.Error(), "gave up after 200ms")
 	require.Equal(t, "partial", string(got))
-}
-
-func TestCallerDeadlineIsNotReportedAsTheOperationTimeout(t *testing.T) {
-	var requests atomic.Int32
-	srv := silentServer(t, &requests)
-	c := newTestClient(t, DefaultResponseHeaderTimeout, DefaultInventoryTimeout)
-	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
-	defer cancel()
-
-	_, err := c.Get(ctx, srv.URL)
-
-	require.ErrorIs(t, err, context.DeadlineExceeded)
-	require.NotContains(t, err.Error(), "gave up after")
 }
 
 func TestConstructorsWireTheDocumentedBounds(t *testing.T) {
@@ -223,7 +201,7 @@ func TestRetryAfterIsCappedAtRetryWaitMax(t *testing.T) {
 	require.EqualValues(t, 2, requests.Load())
 }
 
-func TestStalledErrorBodyReportsTheOperationTimeout(t *testing.T) {
+func TestStalledErrorBodyTimesOut(t *testing.T) {
 	// A 404 is not retried, so its body is read by Get itself for the error.
 	var requests atomic.Int32
 	srv := stallingServer(t, &requests, func(t *testing.T, w http.ResponseWriter) {
@@ -238,5 +216,4 @@ func TestStalledErrorBodyReportsTheOperationTimeout(t *testing.T) {
 	require.ErrorAs(t, err, &statusErr)
 	require.Equal(t, http.StatusNotFound, statusErr.Code)
 	require.ErrorIs(t, err, context.DeadlineExceeded)
-	require.Contains(t, err.Error(), "gave up after 200ms")
 }
