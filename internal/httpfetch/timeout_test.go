@@ -9,8 +9,10 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/hashicorp/go-retryablehttp"
@@ -18,7 +20,7 @@ import (
 )
 
 // The bounds in these tests are milliseconds so a stall is detected quickly.
-// The servers use real sockets, which rules out testing/synctest.
+// The stalling servers use real sockets, which rules out testing/synctest.
 
 // stallingServer runs prelude on every request, then never finishes the
 // response: the handler blocks until the client goes away or the test ends.
@@ -65,11 +67,23 @@ func requireRequests(t *testing.T, requests *atomic.Int32, want int32) {
 		"expected %d requests, got %d", want, requests.Load())
 }
 
-// newTestClient is the production client stack with the given bounds.
-func newTestClient(t *testing.T, responseHeaderTimeout, operationTimeout time.Duration) *client {
+// newTestClient is the production client stack with the given header timeout.
+func newTestClient(t *testing.T, responseHeaderTimeout time.Duration) *client {
 	t.Helper()
-	return newClient(newRetryingClient(testLogger{t}, responseHeaderTimeout), operationTimeout)
+	return &client{httpClient: newRetryingClient(testLogger{t}, responseHeaderTimeout)}
 }
+
+// deadlineCtx is a caller's context that expires after timeout.
+func deadlineCtx(t *testing.T, timeout time.Duration) context.Context {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), timeout)
+	t.Cleanup(cancel)
+	return ctx
+}
+
+type roundTripperFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripperFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
 // withFastBackoff shrinks the retry backoff to a millisecond, so a test that
 // exhausts every retry finishes quickly.
@@ -85,7 +99,7 @@ func withFastBackoff(t *testing.T, c *client) *client {
 func TestResponseHeaderTimeoutFailsEachAttemptAgainstASilentServer(t *testing.T) {
 	var requests atomic.Int32
 	srv := silentServer(t, &requests)
-	c := withFastBackoff(t, newTestClient(t, 20*time.Millisecond, 5*time.Second))
+	c := withFastBackoff(t, newTestClient(t, 20*time.Millisecond))
 
 	_, err := c.Get(t.Context(), srv.URL)
 
@@ -96,13 +110,13 @@ func TestResponseHeaderTimeoutFailsEachAttemptAgainstASilentServer(t *testing.T)
 	requireRequests(t, &requests, 1+retryMax)
 }
 
-func TestOperationTimeoutFailsASilentServerBeforeTheHeaderTimeout(t *testing.T) {
+func TestDeadlineFailsASilentServerBeforeTheHeaderTimeout(t *testing.T) {
 	var requests atomic.Int32
 	srv := silentServer(t, &requests)
-	c := newTestClient(t, DefaultResponseHeaderTimeout, 200*time.Millisecond)
+	c := newTestClient(t, DefaultResponseHeaderTimeout)
 
 	start := time.Now()
-	_, err := c.Get(t.Context(), srv.URL)
+	_, err := c.Get(deadlineCtx(t, 200*time.Millisecond), srv.URL)
 	elapsed := time.Since(start)
 
 	require.ErrorIs(t, err, context.DeadlineExceeded)
@@ -110,7 +124,7 @@ func TestOperationTimeoutFailsASilentServerBeforeTheHeaderTimeout(t *testing.T) 
 	require.Less(t, elapsed, DefaultResponseHeaderTimeout/2, "the 30s header timeout should not have been waited out")
 }
 
-func TestOperationTimeoutCutsTheRetryBackoffShort(t *testing.T) {
+func TestDeadlineCutsTheRetryBackoffShort(t *testing.T) {
 	// Every attempt gets a 500, which is retried after a backoff of at least retryWaitMin.
 	var requests atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -118,10 +132,10 @@ func TestOperationTimeoutCutsTheRetryBackoffShort(t *testing.T) {
 		w.WriteHeader(http.StatusInternalServerError)
 	}))
 	defer srv.Close()
-	c := newTestClient(t, DefaultResponseHeaderTimeout, 200*time.Millisecond)
+	c := newTestClient(t, DefaultResponseHeaderTimeout)
 
 	start := time.Now()
-	_, err := c.Get(t.Context(), srv.URL)
+	_, err := c.Get(deadlineCtx(t, 200*time.Millisecond), srv.URL)
 	elapsed := time.Since(start)
 
 	require.ErrorIs(t, err, context.DeadlineExceeded)
@@ -132,10 +146,10 @@ func TestOperationTimeoutCutsTheRetryBackoffShort(t *testing.T) {
 func TestDownloadTimesOutOnABodyThatStallsAfterTheHeaders(t *testing.T) {
 	var requests atomic.Int32
 	srv := stallingServer(t, &requests, flushPartialBody)
-	c := newTestClient(t, DefaultResponseHeaderTimeout, 200*time.Millisecond)
+	c := newTestClient(t, DefaultResponseHeaderTimeout)
 	destPath := filepath.Join(t.TempDir(), "out.bin")
 
-	err := c.Download(t.Context(), destPath, srv.URL)
+	err := c.Download(deadlineCtx(t, 200*time.Millisecond), destPath, srv.URL)
 
 	require.ErrorIs(t, err, context.DeadlineExceeded)
 	_, statErr := os.Stat(destPath)
@@ -148,9 +162,9 @@ func TestDownloadTimesOutOnABodyThatStallsAfterTheHeaders(t *testing.T) {
 func TestGetBodyReadTimesOutOnABodyThatStalls(t *testing.T) {
 	var requests atomic.Int32
 	srv := stallingServer(t, &requests, flushPartialBody)
-	c := newTestClient(t, DefaultResponseHeaderTimeout, 200*time.Millisecond)
+	c := newTestClient(t, DefaultResponseHeaderTimeout)
 
-	body, err := c.Get(t.Context(), srv.URL)
+	body, err := c.Get(deadlineCtx(t, 200*time.Millisecond), srv.URL)
 	require.NoError(t, err)
 	defer func() { require.NoError(t, body.Close()) }()
 
@@ -159,18 +173,27 @@ func TestGetBodyReadTimesOutOnABodyThatStalls(t *testing.T) {
 	require.Equal(t, "partial", string(got))
 }
 
-func TestConstructorsWireTheDocumentedBounds(t *testing.T) {
-	clients, err := NewCachingClient(testLogger{t})
-	require.NoError(t, err)
-	require.Equal(t, DefaultInventoryTimeout, clients.Caching.(*client).timeout)
-	require.Equal(t, DefaultDownloadTimeout, clients.Passthrough.(*client).timeout)
+func TestDownloadCapsTheWholeOperation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var remaining time.Duration
+		c := NewWithClient(&http.Client{Transport: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+			deadline, ok := r.Context().Deadline()
+			if !ok {
+				return nil, errors.New("the request has no deadline")
+			}
+			remaining = time.Until(deadline)
+			return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader("content"))}, nil
+		})})
 
-	uncached := NewUncachedClients(testLogger{t})
-	require.Equal(t, DefaultInventoryTimeout, uncached.Caching.(*client).timeout)
-	require.Equal(t, DefaultDownloadTimeout, uncached.Passthrough.(*client).timeout)
+		err := c.Download(t.Context(), filepath.Join(t.TempDir(), "out.bin"), "http://steplib.invalid/step.zip")
 
+		require.NoError(t, err)
+		require.Equal(t, DefaultDownloadTimeout, remaining)
+	})
+}
+
+func TestNewClientPinsTheRetryPolicyAndHeaderTimeout(t *testing.T) {
 	plain := NewClient(testLogger{t}).(*client)
-	require.Equal(t, DefaultDownloadTimeout, plain.timeout)
 
 	rt, ok := plain.httpClient.Transport.(*retryablehttp.RoundTripper)
 	require.True(t, ok, "expected a retryablehttp transport, got %T", plain.httpClient.Transport)
@@ -192,9 +215,9 @@ func TestRetryAfterIsCappedAtRetryWaitMax(t *testing.T) {
 		w.WriteHeader(http.StatusOK)
 	}))
 	defer srv.Close()
-	c := withFastBackoff(t, newTestClient(t, DefaultResponseHeaderTimeout, 5*time.Second))
+	c := withFastBackoff(t, newTestClient(t, DefaultResponseHeaderTimeout))
 
-	body, err := c.Get(t.Context(), srv.URL)
+	body, err := c.Get(deadlineCtx(t, 5*time.Second), srv.URL)
 
 	require.NoError(t, err, "the 1h Retry-After should have been capped, not waited out to the deadline")
 	require.NoError(t, body.Close())
@@ -208,9 +231,9 @@ func TestStalledErrorBodyTimesOut(t *testing.T) {
 		w.WriteHeader(http.StatusNotFound)
 		flushPartialBody(t, w)
 	})
-	c := newTestClient(t, DefaultResponseHeaderTimeout, 200*time.Millisecond)
+	c := newTestClient(t, DefaultResponseHeaderTimeout)
 
-	_, err := c.Get(t.Context(), srv.URL)
+	_, err := c.Get(deadlineCtx(t, 200*time.Millisecond), srv.URL)
 
 	var statusErr *StatusError
 	require.ErrorAs(t, err, &statusErr)

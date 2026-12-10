@@ -61,7 +61,8 @@ func New(log stepman.Logger, opts Options) *Activator {
 	clients, err := httpfetch.NewCachingClient(log)
 	if err != nil {
 		log.Warnf("Continuing without the in-memory inventory cache: %s", err)
-		clients = httpfetch.NewUncachedClients(log)
+		plain := httpfetch.NewClient(log)
+		clients = httpfetch.Clients{Caching: plain, Passthrough: plain}
 	}
 
 	return &Activator{

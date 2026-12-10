@@ -3,19 +3,14 @@
 // shared transport for stepman's V2 inventory fetches and precompiled
 // binary downloads.
 //
-// Every operation is bounded, so a stalled server fails the step instead of
-// hanging the build:
+// A stalled server fails the step instead of hanging the build:
 //
 //   - Each attempt waits at most DefaultResponseHeaderTimeout for the response
 //     headers. This catches a server that accepted the connection and went
 //     silent; the attempt is then retried like any other network error.
 //   - Transient failures (network errors, 5xx, 429) are retried with backoff.
-//   - Each client caps a whole Get or Download, retries and body included:
-//     DefaultInventoryTimeout for inventory reads, DefaultDownloadTimeout for
-//     downloads. This is the only bound on a body that stalls mid-stream.
-//
-// Against a server that never answers, an inventory read fits only two
-// attempts into its deadline; every retry runs only when attempts fail fast.
+//   - A whole Download is capped at DefaultDownloadTimeout, retries and body
+//     included. Get streams, so its caller bounds it with a deadline on ctx.
 package httpfetch
 
 import (
@@ -39,10 +34,8 @@ const (
 	// DefaultResponseHeaderTimeout is how long one attempt waits for the
 	// server's response headers after the request is written.
 	DefaultResponseHeaderTimeout = 30 * time.Second
-	// DefaultInventoryTimeout caps one inventory read, retries included.
-	DefaultInventoryTimeout = 60 * time.Second
-	// DefaultDownloadTimeout caps one archive or executable download, retries
-	// and writing the body to disk included.
+	// DefaultDownloadTimeout caps one Download, retries and writing the body
+	// to disk included.
 	DefaultDownloadTimeout = 5 * time.Minute
 
 	// Retry policy, pinned so a retryablehttp upgrade cannot change the bounds.
@@ -52,15 +45,16 @@ const (
 )
 
 // Client streams or atomically downloads HTTP resources. Implementations in
-// this package retry transient failures and bound every operation.
+// this package retry transient failures.
 type Client interface {
 	// Get streams the body of url. The caller closes the returned reader.
-	// Non-2xx responses are returned as an error.
+	// Non-2xx responses are returned as an error. Nothing bounds a body that
+	// stalls mid-stream except a deadline on ctx.
 	Get(ctx context.Context, url string) (io.ReadCloser, error)
 	// Download fetches url and atomically writes it to destPath. Missing
 	// parent directories are created. A temp file is created alongside
 	// destPath and renamed on success so partial downloads never appear at
-	// the final path.
+	// the final path. The whole operation is capped at DefaultDownloadTimeout.
 	Download(ctx context.Context, destPath, url string) error
 	// DownloadWithHash behaves like Download but also verifies that the
 	// downloaded content's SHA256 digest, hex-encoded, matches expectedHash.
@@ -91,12 +85,6 @@ func (r *retryhttpLogger) Printf(f string, v ...any) { r.l.Debugf(f, v...) }
 
 type client struct {
 	httpClient *http.Client
-	// timeout caps one Get or Download, retries and body included.
-	timeout time.Duration
-}
-
-func newClient(httpClient *http.Client, timeout time.Duration) *client {
-	return &client{httpClient: httpClient, timeout: timeout}
 }
 
 // newRetryingClient returns an *http.Client that retries transient failures,
@@ -119,10 +107,9 @@ func cappedBackoff(waitMin, waitMax time.Duration, attemptNum int, resp *http.Re
 	return min(retryablehttp.DefaultBackoff(waitMin, waitMax, attemptNum, resp), waitMax)
 }
 
-// NewClient returns an uncached Client bounded by DefaultDownloadTimeout.
-// Inventory reads belong on the caching client from NewCachingClient.
+// NewClient returns a Client backed by a retryablehttp client.
 func NewClient(logger Logger) Client {
-	return newClient(newRetryingClient(logger, DefaultResponseHeaderTimeout), DefaultDownloadTimeout)
+	return &client{httpClient: newRetryingClient(logger, DefaultResponseHeaderTimeout)}
 }
 
 // NewCachingClient returns a caching and a passthrough Client. Both run over the
@@ -137,21 +124,11 @@ func NewCachingClient(logger Logger) (Clients, error) {
 
 	return Clients{
 		Caching:     caching,
-		Passthrough: newClient(passthrough, DefaultDownloadTimeout),
+		Passthrough: &client{httpClient: passthrough},
 	}, nil
 }
 
-// NewUncachedClients returns the pair NewCachingClient would, without the
-// inventory cache, for when that cache cannot be opened.
-func NewUncachedClients(logger Logger) Clients {
-	hc := newRetryingClient(logger, DefaultResponseHeaderTimeout)
-	return Clients{
-		Caching:     newClient(hc, DefaultInventoryTimeout),
-		Passthrough: newClient(hc, DefaultDownloadTimeout),
-	}
-}
-
-// NewCachingWithClient returns a caching Client bounded by DefaultInventoryTimeout.
+// NewCachingWithClient returns a caching Client.
 // Prefer NewCachingClient unless you need a specific transport.
 func NewCachingWithClient(logger Logger, httpClient *http.Client) (Client, error) {
 	upstream := httpClient.Transport
@@ -166,51 +143,33 @@ func NewCachingWithClient(logger Logger, httpClient *http.Client) (Client, error
 
 	caching := *httpClient
 	caching.Transport = cached
-	return newClient(&caching, DefaultInventoryTimeout), nil
+	return &client{httpClient: &caching}, nil
 }
 
-// NewWithClient returns an uncached Client backed by the given httpClient,
-// bounded by DefaultDownloadTimeout.
+// NewWithClient returns a Client backed by the given httpClient.
 // Prefer NewClient unless you need a specific transport.
 func NewWithClient(httpClient *http.Client) Client {
-	return newClient(httpClient, DefaultDownloadTimeout)
+	return &client{httpClient: httpClient}
 }
 
-func (c *client) Get(parent context.Context, url string) (io.ReadCloser, error) {
-	// One deadline covers the retries inside Do and reading the body; Close releases it.
-	ctx, cancel := context.WithTimeout(parent, c.timeout)
+func (c *client) Get(ctx context.Context, url string) (io.ReadCloser, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
-		cancel()
 		return nil, fmt.Errorf("build request for %s: %w", url, err)
 	}
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		cancel()
 		return nil, fmt.Errorf("GET %s: %w", url, err)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		snippet, readErr := io.ReadAll(io.LimitReader(resp.Body, 1024))
-		closeErr := resp.Body.Close()
-		cancel()
 		return nil, errors.Join(
 			&StatusError{URL: url, Code: resp.StatusCode, Body: string(bytes.TrimSpace(snippet))},
 			readErr,
-			closeErr,
+			resp.Body.Close(),
 		)
 	}
-	return &boundedBody{ReadCloser: resp.Body, cancel: cancel}, nil
-}
-
-// boundedBody is a response body that releases the operation deadline on Close.
-type boundedBody struct {
-	io.ReadCloser
-	cancel context.CancelFunc
-}
-
-func (b *boundedBody) Close() error {
-	defer b.cancel()
-	return b.ReadCloser.Close()
+	return resp.Body, nil
 }
 
 // StatusError is returned by Get when the server responds with a non-2xx
@@ -242,6 +201,9 @@ func (c *client) DownloadWithHash(ctx context.Context, destPath, url, expectedHa
 // digest (hex-encoded) is verified against it before the rename, so a
 // mismatched or partial file never lands at destPath.
 func (c *client) download(ctx context.Context, destPath, url, expectedHash string) error {
+	ctx, cancel := context.WithTimeout(ctx, DefaultDownloadTimeout)
+	defer cancel()
+
 	if err := os.MkdirAll(filepath.Dir(destPath), 0o755); err != nil {
 		return fmt.Errorf("create dest dir for %s: %w", destPath, err)
 	}
